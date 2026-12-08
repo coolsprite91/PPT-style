@@ -1,6 +1,11 @@
 ---
 name: ppt-style
+version: 0.2.1
+display_name: 个人PPT风格工坊
+display_name_en: Personal Slide Style Lab
 description: 面向普通职场人的个人 PPT 风格提炼与三层积木式生成工坊（V0.2.1）。支持从 1～N 份历史 PPT 中多信号合写预分诊、低负担提炼「L1 写稿场景 / L2 场景配套多框架与表达 / L3 多套真实母版皮肤（可绑定可独立）」三层活资产，并在日常按 5 档口语化调用、支持临时参考融合、多轮人机交替手改时间线追踪，以及提炼完成回执教学与固定范式调用查询。当用户说“检查PPT-style是否就绪”“帮我建PPT风格工坊”“提炼我的PPT风格”“用我的风格写PPT/规划PPT/调排版”“怎么发起写PPT”或交回手改后的PPT时使用。
+description_zh: 将个人 PPT 提炼沉淀为风格资产，供后续编写时直接复用。支持从不同场景、不同内容框架、不同视觉样式三个层面分别提炼与灵活搭配；也支持根据用户手动修改的定稿版本提取差异并持续学习，越用越懂用户。当用户经常做特定场景的 PPT、需要提炼或复用个人风格来规划/撰稿/排版/局部改页、希望快速将参考 PPT 或其中某部分复刻为自己的内容，或交回手改定稿沉淀偏好时使用。
+description_en: Distills personal PPT decks into reusable style assets for future slide creation. Extracts and flexibly combines habits across three layers (presentation scenarios, content frameworks, and visual styles), and continuously learns from diffs in user-edited final decks to better match the user's preferences over time. Use when the user regularly creates PPTs for recurring scenarios, wants to extract or reuse their personal style for slide planning, drafting, layout, or partial edits, needs to quickly adapt a reference deck or specific slides into their own content, or returns a manually edited final deck to capture their preferences.
 ---
 
 # PPT-style · 个人 PPT 风格提炼与分层生成工坊（V0.2.1）
