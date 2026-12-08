@@ -1,5 +1,5 @@
 ---
-name: ppt-style
+name: ppt-style-lab
 version: 0.2.1
 display_name: 个人PPT风格工坊
 display_name_en: Personal Slide Style Lab
