@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""snapshot_diff.py — 全局集中修订时间线快照库、多轮人机交替手改追踪与一字不改核对锁（V0.2.0，零第三方依赖）。
+"""snapshot_diff.py — 全局集中修订时间线快照库、多轮人机交替手改追踪、事实前置分流与一字不改核对锁（V0.2.2，零第三方依赖）。
 
 子命令:
-  save-snapshot     出稿时将底稿记入 revisions[] 时间线（>50MB 自动剥离音视频流）
-  diff              支持 latest（仅最新一轮增量）与 cumulative_human（跨多轮纯人工累计汇总）
+  save-snapshot     出稿时将底稿记入 revisions[] 时间线（>50MB 自动剥离音视频流；可选 --embed-doc-id 写入隐形编号）
+  capture-human     AI 续改前自动检测并补抓用户磁盘上的最新手改快照
+  diff              支持 latest（仅最新一轮增量）与 cumulative_human（跨多轮纯人工累计汇总），前置分流事实调整与 0~3 条规则候选
   mark-reviewed     推进用户已审核检查点，避免后续继续手改时重复报告旧改动
   history           查看某份文档的多轮修订时间线
   verify-text-lock  第3层“一字不改核对锁”：允许美观分段，但对数字/单位/金额/百分比/符号零容忍全等校验
@@ -154,6 +155,56 @@ def extract_doc_id(pptx_path: Path) -> str | None:
     return None
 
 
+def ensure_doc_id(pptx_path: Path, doc_id: str | None = None) -> str:
+    """零依赖向 .pptx 的 docProps/core.xml 写入隐形 [ppt-style-id:...]；若已存在则原样保留。"""
+    existing = extract_doc_id(pptx_path)
+    if existing:
+        return existing
+
+    assigned = doc_id or uuid.uuid4().hex[:12]
+    for prefix, uri in (
+        ("cp", NS["cp"]),
+        ("dc", NS["dc"]),
+        ("dcterms", "http://purl.org/dc/terms/"),
+        ("dcmitype", "http://purl.org/dc/dcmitype/"),
+        ("xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+    ):
+        ET.register_namespace(prefix, uri)
+
+    tmp_path = pptx_path.with_name(f".{pptx_path.stem}.{uuid.uuid4().hex[:8]}.tmp.pptx")
+    try:
+        with zipfile.ZipFile(pptx_path, "r") as zin:
+            names = set(zin.namelist())
+            has_core = "docProps/core.xml" in names
+            with zipfile.ZipFile(tmp_path, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "docProps/core.xml":
+                        root = ET.fromstring(data)
+                        desc = root.find(f"{{{NS['dc']}}}description")
+                        if desc is None:
+                            desc = ET.SubElement(root, f"{{{NS['dc']}}}description")
+                        cur = (desc.text or "").strip()
+                        if "[ppt-style-id:" not in cur:
+                            desc.text = (cur + f" [ppt-style-id:{assigned}]").strip()
+                        data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+                    zout.writestr(item, data, compress_type=item.compress_type)
+                if not has_core:
+                    core_root = ET.Element(f"{{{NS['cp']}}}coreProperties")
+                    desc_el = ET.SubElement(core_root, f"{{{NS['dc']}}}description")
+                    desc_el.text = f"[ppt-style-id:{assigned}]"
+                    zout.writestr(
+                        "docProps/core.xml",
+                        ET.tostring(core_root, encoding="utf-8", xml_declaration=True),
+                        compress_type=zipfile.ZIP_DEFLATED,
+                    )
+        os.replace(tmp_path, pptx_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return assigned
+
+
 @dataclass
 class SemanticSlide:
     slide_no: int
@@ -226,7 +277,7 @@ def extract_semantic_slides(pptx_path: Path) -> list[SemanticSlide]:
                     p_txt = _clean_text("".join(t.text or "" for t in p_el.findall(f".//{{{NS['a']}}}t")))
                     if p_txt:
                         sp_paras.append(p_txt)
-                    for rpr in p_el.findall(f".//{{{NS['a']}}}rPr"):
+                    for rpr in (*p_el.findall(f".//{{{NS['a']}}}rPr"), *p_el.findall(f".//{{{NS['a']}}}defRPr")):
                         if "sz" in rpr.attrib:
                             try:
                                 font_sizes.add(round(int(rpr.attrib["sz"]) / 100.0 * 2) / 2.0)
@@ -243,7 +294,7 @@ def extract_semantic_slides(pptx_path: Path) -> list[SemanticSlide]:
             for tbl in root.findall(f".//{{{NS['a']}}}tbl"):
                 table_count += 1
                 for tc in tbl.findall(f".//{{{NS['a']}}}tc"):
-                    for rpr in tc.findall(f".//{{{NS['a']}}}rPr"):
+                    for rpr in (*tc.findall(f".//{{{NS['a']}}}rPr"), *tc.findall(f".//{{{NS['a']}}}defRPr")):
                         if "sz" in rpr.attrib:
                             try:
                                 font_sizes.add(round(int(rpr.attrib["sz"]) / 100.0 * 2) / 2.0)
@@ -399,6 +450,7 @@ def save_snapshot(
     source_label: str = "ai_generated",
     role: str = "ai_build",
     parent_rev_id: str | None = None,
+    embed_doc_id: bool = False,
 ) -> dict[str, Any]:
     """保存只读快照到全局修订时间线，并登记文档隐形编号与原始路径索引。"""
     src = Path(pptx_path_str).resolve()
@@ -411,6 +463,8 @@ def save_snapshot(
     index = _load_index(index_path)
 
     detected_id = doc_id or extract_doc_id(src) or index["paths"].get(str(src)) or uuid.uuid4().hex[:12]
+    if embed_doc_id:
+        detected_id = ensure_doc_id(src, detected_id)
     doc_dir = base_root / detected_id
     doc_dir.mkdir(parents=True, exist_ok=True)
 
@@ -627,13 +681,32 @@ def _align_slides(base: list[SemanticSlide], edited: list[SemanticSlide]) -> lis
     return pairs
 
 
-def _significant_box_shift(boxes_a: list[tuple[float, float, float, float]], boxes_b: list[tuple[float, float, float, float]]) -> bool:
+def _count_shifted_boxes(boxes_a: list[tuple[float, float, float, float]], boxes_b: list[tuple[float, float, float, float]]) -> int:
     if len(boxes_a) != len(boxes_b):
+        return 0
+    return sum(1 for ba, bb in zip(boxes_a, boxes_b) if any(abs(x - y) > 1.0 for x, y in zip(ba, bb)))
+
+
+def _has_title_struct(title: str) -> bool:
+    return any(sep in (title or "") for sep in ("：", ":", "——"))
+
+
+def _is_conclusion_slide(slide: SemanticSlide) -> bool:
+    if slide.font_sizes and max(slide.font_sizes) >= 28.0:
+        return True
+    return "→" in slide.title or "→" in slide.full_text
+
+
+def _is_major_font_change(base_sizes: list[float], hum_sizes: list[float]) -> bool:
+    if not hum_sizes:
         return False
-    for ba, bb in zip(boxes_a, boxes_b):
-        if any(abs(x - y) > 1.0 for x, y in zip(ba, bb)):
-            return True
-    return False
+    if not base_sizes:
+        return len(hum_sizes) >= 2
+    max_delta = abs(max(hum_sizes) - max(base_sizes))
+    min_delta = abs(min(hum_sizes) - min(base_sizes))
+    added_tiers = len(set(hum_sizes) - set(base_sizes))
+    removed_tiers = len(set(base_sizes) - set(hum_sizes))
+    return max_delta >= 2.0 or min_delta >= 2.0 or added_tiers >= 2 or removed_tiers >= 2
 
 
 def _diff_two_slides_lists(
@@ -647,56 +720,139 @@ def _diff_two_slides_lists(
     for bi, hi in aligned:
         if bi is None and hi is not None:
             hs = hum_slides[hi]
+            is_conclusion = _is_conclusion_slide(hs)
             changes.append({
                 "slide_ref": f"第 {hs.slide_no} 页（新增）",
+                "ai_slide": None,
+                "human_slide": hs.slide_no,
                 "kind": "新增页面",
                 "summary": f"新增了主题为《{hs.title or '无标题'}》的页面",
-                "likely_category": "内容增补",
+                "likely_category": "页面规划" if is_conclusion else "内容增补",
+                "change_bucket": "rule_candidate" if is_conclusion else "factual_or_local",
+                "filter_reason": "疑似新增总结或结论拆页结构" if is_conclusion else "单次业务内容增页",
+                "detail": f"新增文本 {len(hs.paragraphs)} 块、字号 {hs.font_sizes}、图片 {len(hs.pic_hashes)} 张",
             })
         elif hi is None and bi is not None:
             bs = base_slides[bi]
             changes.append({
                 "slide_ref": f"原第 {bs.slide_no} 页（已删）",
+                "ai_slide": bs.slide_no,
+                "human_slide": None,
                 "kind": "删除页面",
                 "summary": f"删除了原第 {bs.slide_no} 页《{bs.title or '无标题'}》",
                 "likely_category": "页面规划",
+                "change_bucket": "rule_candidate",
+                "filter_reason": "整页删减或页面结构精简",
+                "detail": "原页被整体删去",
             })
         elif bi is not None and hi is not None:
             bs, hs = base_slides[bi], hum_slides[hi]
             if _norm_text(bs.title) != _norm_text(hs.title):
+                struct_changed = (_has_title_struct(bs.title) != _has_title_struct(hs.title)) or (_jaccard(bs.title, hs.title) < 0.45)
                 changes.append({
                     "slide_ref": f"第 {hs.slide_no} 页",
+                    "ai_slide": bs.slide_no,
+                    "human_slide": hs.slide_no,
                     "kind": "修改标题",
                     "summary": f"将第 {hs.slide_no} 页标题调整为《{hs.title}》",
-                    "likely_category": "内容组织",
+                    "likely_category": "内容组织" if struct_changed else "内容增补",
+                    "change_bucket": "rule_candidate" if struct_changed else "factual_or_local",
+                    "filter_reason": "标题表达结构调整" if struct_changed else "本页标题事实或措辞微调",
+                    "detail": f"原标题《{bs.title[:28]}》→《{hs.title[:28]}》",
                 })
             if _norm_text(bs.full_text) != _norm_text(hs.full_text):
-                b_set = {_norm_text(p) for p in bs.paragraphs}
-                h_set = {_norm_text(p) for p in hs.paragraphs}
+                b_set = {_norm_text(p) for p in bs.paragraphs if _norm_text(p)}
+                h_set = {_norm_text(p) for p in hs.paragraphs if _norm_text(p)}
                 if b_set != h_set:
+                    added_lines = [p for p in hs.paragraphs if _norm_text(p) and _norm_text(p) not in b_set]
+                    removed_lines = [p for p in bs.paragraphs if _norm_text(p) and _norm_text(p) not in h_set]
+                    detail_parts = []
+                    if added_lines:
+                        detail_parts.append("新增: " + " | ".join(x[:40] for x in added_lines[:3]))
+                    if removed_lines:
+                        detail_parts.append("删改: " + " | ".join(x[:40] for x in removed_lines[:3]))
                     changes.append({
                         "slide_ref": f"第 {hs.slide_no} 页",
+                        "ai_slide": bs.slide_no,
+                        "human_slide": hs.slide_no,
                         "kind": "正文增删改",
                         "summary": f"调整了第 {hs.slide_no} 页的正文内容或数据表述",
                         "likely_category": "内容增补",
+                        "change_bucket": "factual_or_local",
+                        "filter_reason": "单次正文事实、数据或口径改写",
+                        "detail": "；".join(detail_parts) or "正文内容更新",
+                    })
+            if _norm_text(bs.notes_text) != _norm_text(hs.notes_text):
+                b_note = _norm_text(bs.notes_text)
+                h_note = _norm_text(hs.notes_text)
+                if b_note and not h_note:
+                    changes.append({
+                        "slide_ref": f"第 {hs.slide_no} 页",
+                        "ai_slide": bs.slide_no,
+                        "human_slide": hs.slide_no,
+                        "kind": "备注变化",
+                        "summary": f"清空了第 {hs.slide_no} 页的底部讲者备注",
+                        "likely_category": "备注习惯",
+                        "change_bucket": "rule_candidate",
+                        "filter_reason": "跨次讲者备注默认习惯候选",
+                        "detail": "原有备注已被清空",
+                    })
+                elif not b_note and h_note:
+                    changes.append({
+                        "slide_ref": f"第 {hs.slide_no} 页",
+                        "ai_slide": bs.slide_no,
+                        "human_slide": hs.slide_no,
+                        "kind": "备注变化",
+                        "summary": f"新增了第 {hs.slide_no} 页的底部讲者备注",
+                        "likely_category": "备注习惯",
+                        "change_bucket": "rule_candidate",
+                        "filter_reason": "跨次讲者备注默认习惯候选",
+                        "detail": f"新增备注: {hs.notes_text[:60]}",
+                    })
+                else:
+                    changes.append({
+                        "slide_ref": f"第 {hs.slide_no} 页",
+                        "ai_slide": bs.slide_no,
+                        "human_slide": hs.slide_no,
+                        "kind": "备注变化",
+                        "summary": f"调整了第 {hs.slide_no} 页的讲者备注措辞",
+                        "likely_category": "内容增补",
+                        "change_bucket": "factual_or_local",
+                        "filter_reason": "单次讲者备注内容微调",
+                        "detail": "讲者备注措辞更新",
                     })
             if bs.font_sizes != hs.font_sizes and hs.font_sizes:
+                major_font = _is_major_font_change(bs.font_sizes, hs.font_sizes)
                 changes.append({
                     "slide_ref": f"第 {hs.slide_no} 页",
+                    "ai_slide": bs.slide_no,
+                    "human_slide": hs.slide_no,
                     "kind": "字号调整",
                     "summary": f"将第 {hs.slide_no} 页文字字号从 {bs.font_sizes} 调整为 {hs.font_sizes}",
                     "likely_category": "视觉样式",
+                    "change_bucket": "rule_candidate" if major_font else "factual_or_local",
+                    "filter_reason": "字号层级调整" if major_font else "本页局部字号微调",
+                    "detail": f"字号集合 {bs.font_sizes} → {hs.font_sizes}",
                 })
-            if _significant_box_shift(bs.shape_boxes_pt, hs.shape_boxes_pt):
+            shifted_cnt = _count_shifted_boxes(bs.shape_boxes_pt, hs.shape_boxes_pt)
+            if shifted_cnt > 0:
+                is_reorg = shifted_cnt >= 3
                 changes.append({
                     "slide_ref": f"第 {hs.slide_no} 页",
+                    "ai_slide": bs.slide_no,
+                    "human_slide": hs.slide_no,
                     "kind": "版面位置移动",
-                    "summary": f"重新调整了第 {hs.slide_no} 页内部区块的摆放位置或大小",
+                    "summary": f"重新调整了第 {hs.slide_no} 页内部区块的摆放位置或大小（{shifted_cnt} 处）",
                     "likely_category": "视觉样式",
+                    "change_bucket": "rule_candidate" if is_reorg else "factual_or_local",
+                    "filter_reason": "整页版面区块重排" if is_reorg else "本页局部防换行或留白微调",
+                    "detail": f"位置或尺寸变化对象 {shifted_cnt} 个",
                 })
             if bs.table_count > hs.table_count or bs.diagram_shapes > hs.diagram_shapes + 1:
                 structural_deletions.append({
                     "slide_ref": f"第 {hs.slide_no} 页",
+                    "ai_slide": bs.slide_no,
+                    "human_slide": hs.slide_no,
                     "deleted_element": "表格" if bs.table_count > hs.table_count else "流程图/图形结构",
                     "follow_up_question": (
                         f"注意到你把第 {hs.slide_no} 页的"
@@ -707,30 +863,189 @@ def _diff_two_slides_lists(
             if bs.pic_hashes != hs.pic_hashes:
                 changes.append({
                     "slide_ref": f"第 {hs.slide_no} 页",
+                    "ai_slide": bs.slide_no,
+                    "human_slide": hs.slide_no,
                     "kind": "配图变化",
-                    "summary": f"替换或增删了第 {hs.slide_no} 页的配图",
+                    "summary": f"替换或增删了第 {hs.slide_no} 页的配图（{len(bs.pic_hashes)}→{len(hs.pic_hashes)} 张）",
                     "likely_category": "素材调整",
+                    "change_bucket": "factual_or_local",
+                    "filter_reason": "单次配图或截图素材替换",
+                    "detail": f"图片数量 {len(bs.pic_hashes)} → {len(hs.pic_hashes)}",
                 })
 
     return changes, structural_deletions
 
 
-def _build_checklist(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _summarize_factual_changes(factual_changes: list[dict[str, Any]]) -> list[str]:
+    if not factual_changes:
+        return []
+    groups: dict[str, list[str]] = {}
+    for ch in factual_changes:
+        reason = ch.get("filter_reason") or "单次事实或局部微调"
+        groups.setdefault(reason, [])
+        ref = ch.get("slide_ref", "")
+        if ref and ref not in groups[reason]:
+            groups[reason].append(ref)
+    summary_lines: list[str] = []
+    for reason, refs in groups.items():
+        cnt = sum(1 for c in factual_changes if (c.get("filter_reason") or "单次事实或局部微调") == reason)
+        ref_txt = "、".join(refs[:4]) + ("等" if len(refs) > 4 else "")
+        summary_lines.append(f"{reason}（涉及 {ref_txt}，共 {cnt} 项）")
+        if len(summary_lines) >= 3:
+            break
+    return summary_lines
+
+
+def partition_changes(
+    changes: list[dict[str, Any]],
+    structural_deletions: list[dict[str, Any]] | None = None,
+    max_candidates: int = 3,
+) -> dict[str, Any]:
+    """将手改差异前置分流为「本次专属调整（默认仅留底账）」与「0~3 条可复用规则候选」。"""
+    factual_or_local = [c for c in changes if c.get("change_bucket") != "rule_candidate"]
+    raw_candidates = [c for c in changes if c.get("change_bucket") == "rule_candidate"]
+
+    for sd in structural_deletions or []:
+        raw_candidates.append({
+            "slide_ref": sd["slide_ref"],
+            "ai_slide": sd.get("ai_slide"),
+            "human_slide": sd.get("human_slide"),
+            "kind": "结构删改",
+            "summary": f"删掉了{sd['slide_ref']}的{sd['deleted_element']}",
+            "likely_category": "视觉样式",
+            "change_bucket": "rule_candidate",
+            "filter_reason": "整块图表或结构删除",
+            "detail": sd.get("follow_up_question", ""),
+        })
+
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for c in raw_candidates:
+        key = (str(c.get("slide_ref", "")), str(c.get("kind", "")), str(c.get("summary", "")))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(c)
+        if len(deduped) >= max_candidates:
+            break
+
+    return {
+        "factual_or_local_changes": factual_or_local,
+        "rule_candidate_changes": deduped,
+        "factual_summary": _summarize_factual_changes(factual_or_local),
+        "no_rule_candidates": len(deduped) == 0,
+    }
+
+
+def _build_checklist(
+    changes: list[dict[str, Any]],
+    structural_deletions: list[dict[str, Any]] | None = None,
+    max_candidates: int = 3,
+) -> list[dict[str, Any]]:
+    part = partition_changes(changes, structural_deletions=structural_deletions, max_candidates=max_candidates)
     checklist = [
         {
             "item_no": 0,
-            "label": "0. 这次是临时应急调整，千万别记入我的长期风格",
+            "label": "0. 本次均为临时或本页专属调整，全部不记入长期风格",
             "default_selected": False,
         }
     ]
-    for idx, ch in enumerate(changes[:5], 1):
+    for idx, ch in enumerate(part["rule_candidate_changes"], 1):
         checklist.append({
             "item_no": idx,
             "label": f"{idx}. [{ch['likely_category']}] {ch['summary']}（是否记为以后默认习惯？）",
             "slide_ref": ch["slide_ref"],
             "summary": ch["summary"],
+            "kind": ch["kind"],
+            "likely_category": ch["likely_category"],
         })
     return checklist
+
+
+def compare_pair_files(
+    base_path_str: str,
+    human_path_str: str,
+    focus_slides: set[int] | None = None,
+    max_candidates: int = 3,
+) -> dict[str, Any]:
+    """直接比对两份 PPTX（基线稿 vs 收口稿），复用统一对齐、副作用过滤与两层分流判据。"""
+    base_path = Path(base_path_str).resolve()
+    hum_path = Path(human_path_str).resolve()
+    if not base_path.is_file():
+        return {"status": "ERROR", "message": f"找不到基线文件：{base_path}"}
+    if not hum_path.is_file():
+        return {"status": "ERROR", "message": f"找不到收口文件：{hum_path}"}
+
+    base_slides = extract_semantic_slides(base_path)
+    hum_slides = extract_semantic_slides(hum_path)
+    aligned = _align_slides(base_slides, hum_slides)
+
+    raw_changes, raw_deletions = _diff_two_slides_lists(base_slides, hum_slides)
+    changed_pairs: set[tuple[int | None, int | None]] = set()
+    filtered_changes: list[dict[str, Any]] = []
+    filtered_deletions: list[dict[str, Any]] = []
+
+    for ch in raw_changes:
+        ai_s, hum_s = ch.get("ai_slide"), ch.get("human_slide")
+        changed_pairs.add((ai_s, hum_s))
+        if focus_slides and (hum_s not in focus_slides) and (ai_s not in focus_slides):
+            continue
+        filtered_changes.append(ch)
+
+    for sd in raw_deletions:
+        ai_s, hum_s = sd.get("ai_slide"), sd.get("human_slide")
+        changed_pairs.add((ai_s, hum_s))
+        if focus_slides and (hum_s not in focus_slides) and (ai_s not in focus_slides):
+            continue
+        filtered_deletions.append(sd)
+
+    ignored_pages: list[int] = []
+    for bi, hi in aligned:
+        if bi is not None and hi is not None:
+            bs, hs = base_slides[bi], hum_slides[hi]
+            if focus_slides and (hs.slide_no not in focus_slides) and (bs.slide_no not in focus_slides):
+                continue
+            if (bs.slide_no, hs.slide_no) not in changed_pairs:
+                ignored_pages.append(hs.slide_no)
+
+    part = partition_changes(filtered_changes, structural_deletions=filtered_deletions, max_candidates=max_candidates)
+    checklist = _build_checklist(filtered_changes, structural_deletions=filtered_deletions, max_candidates=max_candidates)
+
+    if not filtered_changes and not filtered_deletions:
+        return {
+            "status": "NO_CHANGES_DETECTED",
+            "mode": "pair",
+            "ai_slides": len(base_slides),
+            "human_slides": len(hum_slides),
+            "ignored_save_side_effect_slides": ignored_pages,
+            "total_changes": 0,
+            "changes": [],
+            "structural_deletions": [],
+            "factual_or_local_changes": [],
+            "rule_candidate_changes": [],
+            "factual_summary": [],
+            "no_rule_candidates": True,
+            "confirmation_checklist": checklist,
+            "human_hint": "对比后未发现实质文字、备注、字号或明显排版变化（仅保存格式微调），无需额外确认。",
+        }
+
+    return {
+        "status": "CHANGES_DETECTED",
+        "mode": "pair",
+        "ai_slides": len(base_slides),
+        "human_slides": len(hum_slides),
+        "ignored_save_side_effect_slides": ignored_pages,
+        "total_changes": len(filtered_changes),
+        "changes": filtered_changes,
+        "structural_deletions": filtered_deletions,
+        **part,
+        "confirmation_checklist": checklist,
+        "human_hint": (
+            "本轮改动均属单次事实、素材或本页局部微调，已默认归档，无需勾选长期规则。"
+            if part["no_rule_candidates"]
+            else f"已过滤单次事实/局部调整，仅提取 {len(part['rule_candidate_changes'])} 条可复用习惯候选供确认。"
+        ),
+    }
 
 
 def diff_against_snapshot(
@@ -792,15 +1107,20 @@ def diff_against_snapshot(
                     all_changes.extend(chs)
                     all_deletions.extend(dels)
 
-        if not all_changes:
+        if not all_changes and not all_deletions:
             return {
                 "status": "NO_CHANGES_DETECTED",
                 "mode": "cumulative_human",
                 "doc_id": found_doc_id,
                 "excluded_ai_revisions": excluded_ai,
+                "factual_or_local_changes": [],
+                "rule_candidate_changes": [],
+                "factual_summary": [],
+                "no_rule_candidates": True,
                 "human_hint": "整条修订链上未发现纯人工改动，无需额外确认。",
             }
 
+        part = partition_changes(all_changes, structural_deletions=all_deletions)
         return {
             "status": "CHANGES_DETECTED",
             "mode": "cumulative_human",
@@ -811,7 +1131,13 @@ def diff_against_snapshot(
             "total_changes": len(all_changes),
             "changes": all_changes,
             "structural_deletions": all_deletions,
-            "confirmation_checklist": _build_checklist(all_changes),
+            **part,
+            "confirmation_checklist": _build_checklist(all_changes, structural_deletions=all_deletions),
+            "human_hint": (
+                "多轮纯人工改动均属单次事实、素材或本页局部微调，已默认归档，无需勾选长期规则。"
+                if part["no_rule_candidates"]
+                else f"已过滤单次事实/局部调整，仅提取 {len(part['rule_candidate_changes'])} 条可复用习惯候选供确认。"
+            ),
         }
 
     # mode == "latest"
@@ -858,14 +1184,18 @@ def diff_against_snapshot(
         }
 
     changes, structural_deletions = _diff_two_slides_lists(base_slides, hum_slides)
-    if not changes:
+    if not changes and not structural_deletions:
         return {
             "status": "NO_CHANGES_DETECTED",
             "mode": "latest",
             "doc_id": found_doc_id,
             "base_rev_id": base_rev_id,
             "revision_count": revision_count,
-            "human_hint": "对比后未发现实质文字、字号或明显排版变化（仅保存格式微调），无需额外确认。",
+            "factual_or_local_changes": [],
+            "rule_candidate_changes": [],
+            "factual_summary": [],
+            "no_rule_candidates": True,
+            "human_hint": "对比后未发现实质文字、备注、字号或明显排版变化（仅保存格式微调），无需额外确认。",
         }
 
     reviewed_rev_id = None
@@ -873,6 +1203,7 @@ def diff_against_snapshot(
         mr = mark_reviewed(str(hum_path), doc_id=found_doc_id, snapshot_root=str(base_root))
         reviewed_rev_id = mr.get("reviewed_rev_id")
 
+    part = partition_changes(changes, structural_deletions=structural_deletions)
     return {
         "status": "CHANGES_DETECTED",
         "mode": "latest",
@@ -884,7 +1215,13 @@ def diff_against_snapshot(
         "total_changes": len(changes),
         "changes": changes,
         "structural_deletions": structural_deletions,
-        "confirmation_checklist": _build_checklist(changes),
+        **part,
+        "confirmation_checklist": _build_checklist(changes, structural_deletions=structural_deletions),
+        "human_hint": (
+            "本轮改动均属单次事实、素材或本页局部微调，已默认归档，无需勾选长期规则。"
+            if part["no_rule_candidates"]
+            else f"已过滤单次事实/局部调整，仅提取 {len(part['rule_candidate_changes'])} 条可复用习惯候选供确认。"
+        ),
     }
 
 
@@ -960,6 +1297,12 @@ def main(argv: list[str] | None = None) -> int:
     p_save.add_argument("--doc-id", default=None)
     p_save.add_argument("--label", default="ai_generated")
     p_save.add_argument("--role", choices=("ai_build", "human_edit", "ai_revise"), default="ai_build")
+    p_save.add_argument("--embed-doc-id", action="store_true", help="将隐形 doc_id 写入 PPTX 内部属性以支持跨路径追踪")
+
+    p_cap = sub.add_parser("capture-human", help="AI 续改前自动补抓用户磁盘上的最新手改快照")
+    p_cap.add_argument("--pptx", required=True)
+    p_cap.add_argument("--snapshot-root", default=None)
+    p_cap.add_argument("--doc-id", default=None)
 
     p_diff = sub.add_parser("diff", help="比对原地或另存修改稿与底稿差异")
     p_diff.add_argument("--pptx", required=True, help="用户修改后的 PPTX 路径")
@@ -984,9 +1327,21 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "save-snapshot":
-        res = save_snapshot(args.pptx, snapshot_root=args.snapshot_root, doc_id=args.doc_id, source_label=args.label, role=args.role)
+        res = save_snapshot(
+            args.pptx,
+            snapshot_root=args.snapshot_root,
+            doc_id=args.doc_id,
+            source_label=args.label,
+            role=args.role,
+            embed_doc_id=args.embed_doc_id,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("status") == "SAVED" else 1
+
+    if args.cmd == "capture-human":
+        res = capture_human_revision_if_changed(args.pptx, snapshot_root=args.snapshot_root, doc_id=args.doc_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.cmd == "diff":
         res = diff_against_snapshot(

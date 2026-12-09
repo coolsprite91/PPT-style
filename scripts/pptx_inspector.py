@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pptx_inspector.py — 零第三方依赖 PPTX 深层结构与样式解析器。
+"""pptx_inspector.py — 零第三方依赖 PPTX 深层结构、多人合写分诊、空白母版剥离与样式解析器。
 
 基于 Python 标准库直接解析 OOXML 压缩包：
-  - check-file: 真实文件头校验（拦截 .ppt / .dps / 加密文件，识别 PDF/图片，检测 >50MB 视频流）
-  - scan:       穿透 slide → slideLayout → slideMaster → theme1.xml 颜色与中文字体继承，
-                统计图表/备注/表格/粗糙排版硬伤、章节块聚类、同源改稿折叠与双峰风格探测，
-                仅输出本地算完的浓缩摘要 JSON，严禁撑爆对话上下文。
+  - check-file:     真实文件头校验（拦截 .ppt / .dps / 加密文件，识别 PDF/图片，检测 >50MB 视频流）
+  - triage:         多信号多人合写预分诊（绿组纯个人 / 黄组疑似合写 / 灰组纯模板）
+  - extract-master: 从代表作剥离全部内容页生成干净空白母版 .pptx，并可选输出 theme_tokens JSON
+  - scan:           穿透 slide → slideLayout → slideMaster → theme1.xml 颜色与中文字体继承，
+                    统计图表/备注/表格/粗糙排版硬伤、章节块聚类、同源改稿折叠与双峰风格探测，
+                    仅输出本地算完的浓缩摘要 JSON，严禁撑爆对话上下文。
 """
 
 from __future__ import annotations
@@ -1221,18 +1223,49 @@ def inspect_deck(path_str: str, selected_slides: set[int] | None = None) -> dict
     }
 
 
-def extract_clean_master_pptx(src_pptx_path: str, out_template_path: str) -> dict[str, Any]:
-    """从代表作中剥离全部内容页，保留真实母版/版式/主题色板生成干净模板底座。"""
+def extract_clean_master_pptx(
+    src_pptx_path: str,
+    out_template_path: str,
+    tokens_out_path: str | None = None,
+) -> dict[str, Any]:
+    """从代表作中剥离全部内容页，保留真实母版/版式/主题色板生成干净模板底座，并提取色板尺寸摘要。"""
     src = Path(src_pptx_path).resolve()
     out_p = Path(out_template_path).resolve()
     if not src.is_file():
         return {"status": "ERROR", "message": f"找不到源文件：{src}"}
+
+    insp = inspect_deck(str(src))
+    theme_tokens = insp.get("theme_tokens", {})
+    slide_size_in = insp.get("slide_size_in", [13.333, 7.5])
+
+    def _maybe_write_tokens(tpl_path: str) -> str | None:
+        if not tokens_out_path:
+            return None
+        tok_p = Path(tokens_out_path).resolve()
+        tok_p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "source_file": src.name,
+            "template_path": tpl_path,
+            "slide_size_in": slide_size_in,
+            "slide_width_in": slide_size_in[0] if len(slide_size_in) >= 2 else 13.333,
+            "slide_height_in": slide_size_in[1] if len(slide_size_in) >= 2 else 7.5,
+            "theme_tokens": theme_tokens,
+        }
+        tok_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return str(tok_p)
+
     if importlib.util.find_spec("pptx") is None:
-        return {
+        tok_written = _maybe_write_tokens(str(src))
+        res: dict[str, Any] = {
             "status": "FALLBACK_REFERENCE",
             "mode": "source_reference",
             "template_path": str(src),
+            "slide_size_in": slide_size_in,
+            "theme_tokens": theme_tokens,
         }
+        if tok_written:
+            res["tokens_path"] = tok_written
+        return res
     from pptx import Presentation
 
     prs = Presentation(str(src))
@@ -1248,10 +1281,80 @@ def extract_clean_master_pptx(src_pptx_path: str, out_template_path: str) -> dic
                 pass
     out_p.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out_p))
-    return {
+    tok_written = _maybe_write_tokens(str(out_p))
+    res = {
         "status": "EXTRACTED",
         "mode": "clean_master_pptx",
         "template_path": str(out_p),
+        "slide_size_in": slide_size_in,
+        "theme_tokens": theme_tokens,
+    }
+    if tok_written:
+        res["tokens_path"] = tok_written
+    return res
+
+
+def triage_paths(paths_list: list[str]) -> dict[str, Any]:
+    """对目录或文件列表做多信号预分诊：分出绿组(纯个人)/黄组(疑似合写)/灰组(纯模板)/待处理格式异常。"""
+    files: list[Path] = []
+    for raw in paths_list:
+        p = Path(raw)
+        if p.is_dir() and p.suffix.lower() == ".key":
+            files.append(p)
+        elif p.is_dir():
+            files.extend(sorted(x for x in p.iterdir() if x.is_file() or (x.is_dir() and x.suffix.lower() == ".key")))
+        elif p.exists():
+            files.append(p)
+
+    green_group: list[dict[str, Any]] = []
+    yellow_group: list[dict[str, Any]] = []
+    gray_group: list[dict[str, Any]] = []
+    needs_attention: list[dict[str, Any]] = []
+
+    for fp in files:
+        chk = check_file(str(fp))
+        st = chk.get("status")
+        if st != "VALID_PPTX":
+            needs_attention.append({"file": fp.name, "path": str(fp), "status": st, "human_hint": chk.get("human_hint", "")})
+            continue
+        insp = inspect_deck(str(fp))
+        tg = insp.get("triage_group", "green_likely_personal")
+        item = {
+            "file": fp.name,
+            "path": str(fp),
+            "total_slides": insp.get("total_slides", 0),
+            "triage_group": tg,
+            "triage_reason": insp.get("triage_reason", ""),
+            "collab_signals": insp.get("collab_signals", []),
+            "chapter_blocks": insp.get("chapter_blocks", [])[:6],
+        }
+        if tg == "yellow_suspected_collab":
+            yellow_group.append(item)
+        elif tg == "gray_template":
+            gray_group.append(item)
+        else:
+            green_group.append(item)
+
+    yellow_prompt = ""
+    if yellow_group:
+        names = "、".join(f"《{x['file']}》（{x['triage_reason']}）" for x in yellow_group[:3])
+        yellow_prompt = (
+            f"检测到 {len(yellow_group)} 份疑似多人合写稿：{names}。\n"
+            "提醒：提炼个人风格尽量不要把同事写的页面混进来，否则容易学偏。\n"
+            "请确认怎么处理这些合写稿（共 1 个问题）：\n"
+            "A. 一键去掉，这次暂不纳入提炼（推荐最省心）\n"
+            "B. 保留但标出哪些页是我写的（直接报页码或关键词，不拆原文件）\n"
+            "C. 我确认整份都是我自己写的"
+        )
+
+    return {
+        "status": "TRIAGED",
+        "total_scanned": len(files),
+        "green_likely_personal": green_group,
+        "yellow_suspected_collab": yellow_group,
+        "gray_template": gray_group,
+        "needs_attention": needs_attention,
+        "human_triage_prompt": yellow_prompt,
     }
 
 
@@ -1599,11 +1702,29 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--pptx", action="append", default=[], help="PPTX 文件路径（可多次传入）")
     p_scan.add_argument("--manifest", help="包含待扫描清单的 JSON 文件")
 
+    p_tri = sub.add_parser("triage", help="多人合写多信号预分诊（分出绿/黄/灰组）")
+    p_tri.add_argument("--path", action="append", required=True, help="待分诊文件或目录路径（可多次传入）")
+
+    p_ext = sub.add_parser("extract-master", help="剥离内容页生成干净空白母版 .pptx 并提取色板尺寸")
+    p_ext.add_argument("--src", required=True, help="源 PPTX 文件路径")
+    p_ext.add_argument("--out", required=True, help="输出空白母版 .pptx 路径")
+    p_ext.add_argument("--tokens-out", default=None, help="可选：输出母版色板与画布尺寸 JSON 路径")
+
     args = parser.parse_args(argv)
     if args.cmd == "check-file":
         res = check_file(args.path)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "triage":
+        res = triage_paths(args.path)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "extract-master":
+        res = extract_clean_master_pptx(args.src, args.out, tokens_out_path=args.tokens_out)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("status") != "ERROR" else 2
 
     if args.cmd == "scan":
         specs: list[dict[str, Any]] = []

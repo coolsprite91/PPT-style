@@ -271,66 +271,35 @@ AUTHOR_STOPWORDS = {
 
 
 def triage_paths(paths_list: list[str]) -> dict[str, Any]:
-    """对目录或文件列表做多信号预分诊：分出绿组(纯个人)/黄组(疑似合写)/灰组(纯模板)/待处理格式异常。"""
-    files: list[Path] = []
-    for raw in paths_list:
-        p = Path(raw)
-        if p.is_dir() and p.suffix.lower() == ".key":
-            files.append(p)
-        elif p.is_dir():
-            files.extend(sorted(x for x in p.iterdir() if x.is_file() or (x.is_dir() and x.suffix.lower() == ".key")))
-        elif p.exists():
-            files.append(p)
+    """对目录或文件列表做多信号预分诊（统一委托给 pptx_inspector.triage_paths）。"""
+    return pptx_inspector.triage_paths(paths_list)
 
-    green_group: list[dict[str, Any]] = []
-    yellow_group: list[dict[str, Any]] = []
-    gray_group: list[dict[str, Any]] = []
-    needs_attention: list[dict[str, Any]] = []
 
-    for fp in files:
-        chk = pptx_inspector.check_file(str(fp))
-        st = chk.get("status")
-        if st != "VALID_PPTX":
-            needs_attention.append({"file": fp.name, "path": str(fp), "status": st, "human_hint": chk.get("human_hint", "")})
-            continue
-        insp = pptx_inspector.inspect_deck(str(fp))
-        tg = insp.get("triage_group", "green_likely_personal")
-        item = {
-            "file": fp.name,
-            "path": str(fp),
-            "total_slides": insp.get("total_slides", 0),
-            "triage_group": tg,
-            "triage_reason": insp.get("triage_reason", ""),
-            "collab_signals": insp.get("collab_signals", []),
-            "chapter_blocks": insp.get("chapter_blocks", [])[:6],
-        }
-        if tg == "yellow_suspected_collab":
-            yellow_group.append(item)
-        elif tg == "gray_template":
-            gray_group.append(item)
-        else:
-            green_group.append(item)
-
-    yellow_prompt = ""
-    if yellow_group:
-        names = "、".join(f"《{x['file']}》（{x['triage_reason']}）" for x in yellow_group[:3])
-        yellow_prompt = (
-            f"检测到 {len(yellow_group)} 份疑似多人合写稿：{names}。\n"
-            "提醒：提炼个人风格尽量不要把同事写的页面混进来，否则容易学偏。\n"
-            "请确认怎么处理这些合写稿（共 1 个问题）：\n"
-            "A. 一键去掉，这次暂不纳入提炼（推荐最省心）\n"
-            "B. 保留但标出哪些页是我写的（直接报页码或关键词，不拆原文件）\n"
-            "C. 我确认整份都是我自己写的"
-        )
-
+def recommend_lane(
+    page_count: int | None = None,
+    tier: int = 1,
+    scope_clear: bool = True,
+    explicit_lane: str | None = None,
+) -> dict[str, Any]:
+    """轻量双车道推荐（与 5 档正交，面向日常写稿提效、不引入复杂底账）。"""
+    eff_exp = (explicit_lane or "").strip().lower()
+    if eff_exp in ("fast", "standard"):
+        lane = eff_exp
+        reason = "按你明确指定的节奏推进。"
+    elif tier in (4, 5):
+        lane = "fast"
+        reason = "定稿纯排版或旧稿局部改页范围确定，走快车道确认 1 次即可直接出稿。"
+    elif page_count is not None and 1 <= page_count <= 3 and scope_clear:
+        lane = "fast"
+        reason = f"本次约 {page_count} 页且目标清晰，走快车道合为一屏微卡确认 1 次即可直接出稿。"
+    else:
+        lane = "standard"
+        reason = "4 页以上整稿、页数未定或逻辑尚需梳理，走标准道按大纲、内容、排版分步确认更稳。"
     return {
-        "status": "TRIAGED",
-        "total_scanned": len(files),
-        "green_likely_personal": green_group,
-        "yellow_suspected_collab": yellow_group,
-        "gray_template": gray_group,
-        "needs_attention": needs_attention,
-        "human_triage_prompt": yellow_prompt,
+        "recommended_lane": lane,
+        "lane_label_cn": "快车道" if lane == "fast" else "标准道",
+        "pause_points": 1 if lane == "fast" else 2,
+        "reason": reason,
     }
 
 
@@ -1374,6 +1343,10 @@ def handle_profile(args: argparse.Namespace, home_dir: Path) -> dict[str, Any]:
             active_mid = reg.get("active_mask", "default")
             chosen_mask = next((m for m in mask_objs if m.get("mask_id") == active_mid), mask_objs[0] if mask_objs else {})
 
+        page_count = getattr(args, "pages", None)
+        tier = getattr(args, "tier", 1) or 1
+        explicit_lane = getattr(args, "lane", None)
+
         return {
             "status": "COMBO_RESOLVED",
             "profile_id": pid,
@@ -1384,6 +1357,7 @@ def handle_profile(args: argparse.Namespace, home_dir: Path) -> dict[str, Any]:
             "l2_settings": l2_data.get("settings", {}),
             "l3_mask": chosen_mask,
             "combo_mode": "manual_mix" if req_mask else "scenario_default",
+            "lane_recommendation": recommend_lane(page_count=page_count, tier=tier, explicit_lane=explicit_lane),
         }
 
     if action == "export-share":
@@ -1479,6 +1453,7 @@ def generate_usage_guide(
         "3. 按大纲填内容：“这几页大纲定了，帮我把每页具体内容写出来”（锁死页数和结构，写标题、正文和备注）",
         "4. 定稿只美化排版：“文字已经定稿了，一字不改帮我按我的风格排版”（数字和文字一字不改，按安全留白排成成品）",
         "5. 旧稿局部加改页：“在这份 PPT 第 X 页后加两页（或只改第 X 页），别的页别动”（其余页原封不动，仅改指定位置）",
+        "- 快慢双车道（自动选）：1～3 页或局部改页/纯排版默认“快车道”（合并确认 1 次直接出稿）；4 页及以上整稿走“标准道”（先定规划再填内容），也可随时口头指定。",
         "",
         "【自由混搭与临时借参考】",
         f"- 场景和皮肤自由混搭：说“用我的{first_sc_name}框架，但视觉换成「{alt_mask_name}」”",
@@ -1665,6 +1640,9 @@ def main(argv: list[str] | None = None) -> int:
     p_prof.add_argument("--decision", choices=("accept", "adjust", "drop"), default="accept")
     p_prof.add_argument("--note", default="")
     p_prof.add_argument("--scenario", default="")
+    p_prof.add_argument("--pages", type=int, default=None)
+    p_prof.add_argument("--tier", type=int, default=1)
+    p_prof.add_argument("--lane", choices=("fast", "standard"), default=None)
 
     p_ug = sub.add_parser("usage-guide")
     p_ug.add_argument("--workspace", default=None)
