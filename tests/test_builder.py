@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -53,6 +54,76 @@ class BuilderTests(Sandbox):
         self.assertIn("纯视觉皮肤预览", shapes[0].text)
         self.assertTrue(any(s.has_table for s in shapes))
 
+    def check_batch(self, replacements, expected, *, after=1, insert=""):
+        def page(title):
+            return {"title": title, "notes": "note-" + title}
+
+        first = builder.build_pptx({"slides": [page(t) for t in "ABC"]}, str(self.output))
+        original = self.output.read_bytes()
+        revised = self.root / "batch.pptx"
+        plan = {
+            "replace_slides": [dict(page(title), slide_no=n) for n, title in replacements],
+            "insert_after_slide": after,
+            "slides": [page(t) for t in insert],
+        }
+        result = builder.build_pptx(plan, str(revised), mode="patch", base_pptx_str=str(self.output))
+        self.assertEqual(result["status"], "BUILT")
+        self.assertEqual(result["doc_id"], first["doc_id"])
+        self.assertEqual(self.output.read_bytes(), original)
+        with ZipFile(revised) as archive:
+            parts = archive.namelist()
+            self.assertEqual(len(parts), len(set(parts)), "duplicate PPTX parts")
+            self.assertEqual(sum(p.startswith("ppt/slides/slide") for p in parts), len(expected))
+        # Read back through both python-pptx and the independent XML snapshot reader.
+        slides = Presentation(str(revised)).slides
+        self.assertEqual(result["slide_count"], len(expected))
+        self.assertEqual([s.shapes[0].text for s in slides], list(expected))
+        original_ids = [s.slide_id for s in Presentation(str(self.output)).slides]
+        final_ids = [s.slide_id for s in slides]
+        self.assertEqual(final_ids[:after] + final_ids[after + len(insert):], original_ids)
+        self.assertEqual(len(set(final_ids)), len(expected))
+        self.assertEqual([s.notes_slide.notes_text_frame.text for s in slides],
+                         ["note-" + title for title in expected])
+        self.assertEqual([s.title for s in diff.extract_semantic_slides(revised)], list(expected))
+
+    def test_replace_and_insert_in_one_patch(self):
+        self.check_batch([(2, "X")], "AYXC", insert="Y")
+
+    def test_replace_adjacent_slides_in_one_patch(self):
+        self.check_batch([(2, "X"), (3, "Z")], "AXZ")
+
+    def test_unsorted_replacements_and_insert_boundaries(self):
+        for after, expected in [(0, "UVXBZ"), (2, "XBUVZ"), (3, "XBZUV")]:
+            with self.subTest(after=after):
+                self.check_batch([(3, "Z"), (1, "X")], expected, after=after, insert="UV")
+
+    def test_replacements_use_original_bounds_and_last_edit_wins(self):
+        self.check_batch([(2, "W"), (4, "Q"), (2, "X"), (0, "R")], "AXCY", after=3, insert="Y")
+
+    def test_cli_can_patch_an_already_patched_deck_with_media(self):
+        source = make_deck(self.root / "media.pptx", pages=3, color="red", table=True)
+        picture = next(s.image.blob for s in Presentation(str(source)).slides[1].shapes
+                       if hasattr(s, "image"))
+        blueprint = self.root / "edits.json"
+        for step, last, expected in [(1, 3, ["X1", "Y1", "图形练习 2", "Z1"]),
+                                     (2, 4, ["X2", "Y2", "Y1", "图形练习 2", "Z2"])]:
+            output = self.root / f"round-{step}.pptx"
+            blueprint.write_text(json.dumps({
+                "replace_slides": [{"target_slide_no": last, "title": f"Z{step}"},
+                                   {"slide_no": 1, "title": f"X{step}"}],
+                "insert_after_slide": 1,
+                "slides": [{"title": f"Y{step}"}],
+            }), encoding="utf-8")
+            result = self.cli("pptx_builder.py", "build", "--mode", "patch", "--base-pptx",
+                              source, "--blueprint", blueprint, "--out", output)
+            self.assertEqual(result["status"], "BUILT")
+            slides = Presentation(str(output)).slides
+            self.assertEqual([s.shapes[0].text for s in slides], expected)
+            untouched = slides[len(expected) - 2]
+            self.assertEqual([s.image.blob for s in untouched.shapes if hasattr(s, "image")], [picture])
+            self.assertEqual([s.table.cell(0, 0).text for s in untouched.shapes if s.has_table], ["图案"])
+            source = output
+
     def test_patch_and_review_keep_only_human_edits_in_cumulative_diff(self):
         plan = {"slides": [{"title": title} for title in ("圆形", "方形", "星形")]}
         first = builder.build_pptx(plan, str(self.output))
@@ -62,7 +133,7 @@ class BuilderTests(Sandbox):
         prs.slides[0].notes_slide.notes_text_frame.text = "先讲圆形"
         prs.save(str(self.output))
 
-        # One replacement per save. Reopen before inserting (see tests/README.md).
+        # Simulate two separate AI turns between human edits.
         replaced = self.root / "replaced.pptx"
         edits = {"replace_slides": [{"slide_no": 2, "title": "矩形"}]}
         result = builder.build_pptx(edits, str(replaced), mode="patch", base_pptx_str=str(self.output))

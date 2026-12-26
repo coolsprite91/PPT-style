@@ -63,7 +63,7 @@ python3 "<skill_dir>/scripts/workspace_manager.py" profile resolve-combo --scena
   > 1. 原 PPT 文件是哪一份？（直接拖进来或给路径）
   > 2. 具体要在**第几页后面加几页**，或者**只改哪一页**？
   > 3. 新加或要改的这几页，具体要写什么内容（或把相关资料丢给我）？默认我会自动对齐前后两页的画风，有特殊要求再说。”
-- **执行**：调用 `pptx_builder.py build --mode patch`，每次只用 `replace_slides` 替换一页，或只用 `insert_after_slide` 插页。一次替换多页或混用两种操作可能导致页面重复、内容丢失。先按原页码逐页替换，再插页。每次另存后重新打开，以最新文件作为下一次输入，交付前核对页序和内容。
+- **执行**：调用 `pptx_builder.py build --mode patch`，可同时用 `replace_slides` 替换多页、用 `slides` 插入新页。替换页码从 1 开始，`insert_after_slide` 表示在原稿第几页后插入，0 表示插到开头，省略时追加到末尾。两者均按原稿页码计算。例如原稿 A、B、C，替换第 2 页为 X，同时在第 1 页后插入 Y，结果为 A、Y、X、C。另存后核对页序和内容。
 
 ---
 

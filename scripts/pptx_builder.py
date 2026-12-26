@@ -565,43 +565,35 @@ def build_pptx(
     # Build or patch slides
     if mode == "patch" and base_pptx_str and Path(base_pptx_str).is_file():
         sld_id_lst = prs.slides._sldIdLst
-        # 1. 原地替换指定既有页（其余页 100% 不动）
-        for rep_spec in eff_blueprint.get("replace_slides", []):
-            target_no = int(rep_spec.get("slide_no") or rep_spec.get("target_slide_no") or 0)
-            if target_no < 1 or target_no > len(prs.slides):
-                continue
-            new_slide = prs.slides.add_slide(blank_layout)
-            _populate_slide(new_slide, rep_spec)
-            new_el = sld_id_lst[-1]
-            old_el = sld_id_lst[target_no - 1]
-            old_rid = old_el.attrib.get(REL_ID_ATTR, "")
-            sld_id_lst.remove(new_el)
-            old_el.addprevious(new_el)
-            sld_id_lst.remove(old_el)
-            if old_rid:
-                try:
-                    prs.part.drop_rel(old_rid)
-                except Exception:
-                    pass
-
-        # 2. 在指定页位后插入新页
-        insert_after = eff_blueprint.get("insert_after_slide", len(prs.slides))
-        new_slides_specs = eff_blueprint.get("slides", [])
         initial_count = len(prs.slides)
-        added_count = 0
-        for s_spec in new_slides_specs:
+        replacements = {}
+        for spec in eff_blueprint.get("replace_slides", []):
+            target_no = int(spec.get("slide_no") or spec.get("target_slide_no") or 0)
+            if 1 <= target_no <= initial_count:
+                replacements[target_no] = spec  # 同一页沿用最后一次指定的内容
+
+        # python-pptx 按当前页数 + 1 分配 slideN.xml。先追加所有新页，
+        # 再移除旧页引用，避免连续替换或混合插页时分配到同一个文件名。
+        def _append_page(spec: dict[str, Any]) -> Any:
             slide = prs.slides.add_slide(blank_layout)
-            _populate_slide(slide, s_spec)
-            added_count += 1
-        if 0 <= insert_after < initial_count and added_count > 0:
-            all_ids = list(sld_id_lst)
-            moved = all_ids[initial_count:]
-            kept = all_ids[:initial_count]
-            new_order = kept[:insert_after] + moved + kept[insert_after:]
-            for el in all_ids:
-                sld_id_lst.remove(el)
-            for el in new_order:
-                sld_id_lst.append(el)
+            _populate_slide(slide, spec)
+            return sld_id_lst[-1]
+
+        replaced = {n: _append_page(spec) for n, spec in replacements.items()}
+        inserted = [_append_page(spec) for spec in eff_blueprint.get("slides", [])]
+
+        # 原位置保留原页 ID，只把它指向新内容。此时插页尚未改变原页码。
+        for target_no, new_el in replaced.items():
+            old_el = sld_id_lst[target_no - 1]
+            old_rid = old_el.attrib[REL_ID_ATTR]
+            old_el.set(REL_ID_ATTR, new_el.attrib[REL_ID_ATTR])
+            sld_id_lst.remove(new_el)
+            prs.part.drop_rel(old_rid)
+
+        insert_after = eff_blueprint.get("insert_after_slide", initial_count)
+        if 0 <= insert_after < initial_count:
+            for offset, new_el in enumerate(inserted):
+                sld_id_lst.insert(insert_after + offset, new_el)
     else:
         for s_spec in eff_blueprint.get("slides", []):
             slide = prs.slides.add_slide(blank_layout)
