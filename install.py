@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""install.py — PPT-style 多端全嗅探全局安装器（V0.2.0，机读目录名统一小写 ppt-style）。
+"""install.py — PPT-style 多端全嗅探全局安装器（V0.2.3，机读目录名 ppt-style-lab）。
 
 铁律:
-  1. 机读技能目录名统一为全小写 `ppt-style`，兼容所有严格校验小写命名的桌面 AI 客户端。
+  1. 机读技能目录名统一为全小写 `ppt-style-lab`，兼容所有严格校验小写命名的桌面 AI 客户端。
   2. 未显式指定 `--target-dir` 时，自动扫描本机已存在的主流客户端全局目录并同步写入
      （包含 ~/.gemini/config/skills/ 软链同步支持）；若一台都未探测到，回落至 ~/.agents/skills。
-  3. 发现同名旧目录、旧软链或旧版大写 `PPT-style` 时，一律移入 ~/.ppt-style/backups/<timestamp>/，
+  3. 发现同名旧目录、旧软链或旧版 `ppt-style` / `PPT-style` 时，一律移入 ~/.ppt-style/backups/<timestamp>/，
      绝不把备份目录留在全局 skills/ 同级目录下（防止客户端误扫描并冲突触发）。
 """
 
@@ -28,8 +28,8 @@ except Exception:
     pass
 
 
-SKILL_NAME = "ppt-style"
-LEGACY_SKILL_NAMES = ("PPT-style",)
+SKILL_NAME = "ppt-style-lab"
+LEGACY_SKILL_NAMES = ("ppt-style", "PPT-style")
 SKILL_SOURCE = Path(__file__).resolve().parent
 DIST_FILES = ("SKILL.md", "VERSION", "README.md", "install.py", "install_windows.bat", "install_mac.command")
 DIST_DIRS = ("references", "scripts")
@@ -79,7 +79,7 @@ def detect_client_skill_dirs(user_home: Path) -> list[tuple[Path, str]]:
 
 
 def _matching_skill_entries(target_dir: Path) -> list[Path]:
-    """按实际磁盘目录/软链名匹配 ppt-style 或历史旧名，避免大小写不敏感导致重复匹配。"""
+    """按实际磁盘目录/软链名匹配当前技能名或历史旧名，避免大小写不敏感导致重复匹配。"""
     if not target_dir.is_dir():
         return []
     targets_set = {SKILL_NAME, *LEGACY_SKILL_NAMES}
@@ -255,13 +255,13 @@ def uninstall_skill(
             backups.append(b_rec)
 
     if not removed_from:
-        return {"status": "NOT_INSTALLED", "human_hint": "未在已探测目录检测到已安装的 ppt-style 技能。"}
+        return {"status": "NOT_INSTALLED", "human_hint": f"未在已探测目录检测到已安装的 {SKILL_NAME} 技能。"}
 
     return {
         "status": "UNINSTALLED",
         "removed_from": removed_from,
         "backup_paths": backups,
-        "human_hint": f"已从 {len(removed_from)} 个目录卸载 ppt-style（你的个人风格档案仍安全保留，日后重装即可恢复）。",
+        "human_hint": f"已从 {len(removed_from)} 个目录卸载 {SKILL_NAME}（你的个人风格档案仍安全保留，日后重装即可恢复）。",
     }
 
 
